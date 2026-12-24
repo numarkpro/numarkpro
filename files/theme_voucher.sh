@@ -1,12 +1,33 @@
 #!/bin/sh
 
 # ===== PORTAL SETTINGS =====
-VOUCHER_ROLL="/tmp/ndslog/vouchers.txt"
+CONF_FILE="/etc/opennds/tg_bot.conf"
+[ -f "$CONF_FILE" ] && . "$CONF_FILE"
+
+VOUCHER_ROLL="${VOUCHER_ROLL:-/tmp/ndslog/vouchers.txt}"
+LOCK_DIR="/tmp/ndslog/.vouchers.lock"
 PORTAL_TITLE="Guest Wi-Fi"
 PORTAL_SUBTITLE="Enter your one-time access code"
 # ===========================
 
 title="theme_guest_voucher"
+
+lock_acquire() {
+	mkdir -p "$(dirname "$LOCK_DIR")"
+	tries=0
+	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+		tries=$((tries + 1))
+		if [ "$tries" -ge 10 ]; then
+			rm -rf "$LOCK_DIR"
+			mkdir "$LOCK_DIR" 2>/dev/null && break
+		fi
+		sleep 1 2>/dev/null || true
+	done
+}
+
+lock_release() {
+	rmdir "$LOCK_DIR" 2>/dev/null || rm -rf "$LOCK_DIR"
+}
 
 generate_splash_sequence() {
 	if [ -n "$voucher" ]; then
@@ -24,7 +45,7 @@ generate_splash_sequence() {
 				footer
 				;;
 			2)
-				login_form "Code not found. Please check and try again."
+				login_form "Code not found or already used."
 				footer
 				;;
 			3)
@@ -84,27 +105,53 @@ check_voucher() {
 	fi
 }
 
-mark_voucher_used() {
+remove_voucher() {
 	code_in="$1"
-	now_ts=$(date +%s)
+	lock_acquire
 	tmp_roll="${VOUCHER_ROLL}.tmp.$$"
+	remaining=0
 
 	: > "$tmp_roll"
-	while IFS=',' read -r v_code v_drate v_urate v_dquota v_uquota v_sess v_used || [ -n "$v_code" ]; do
-		v_code_clean=$(printf '%s' "$v_code" | tr -d ' \t\r' | tr 'A-Z' 'a-z')
-		if [ "$v_code_clean" = "$code_in" ]; then
-			printf '%s,%s,%s,%s,%s,%s,%s\n' \
-				"$v_code" "${v_drate:-0}" "${v_urate:-0}" "${v_dquota:-0}" "${v_uquota:-0}" "${v_sess:-0}" "$now_ts" >> "$tmp_roll"
-		else
-			if [ -n "$v_code" ]; then
+	if [ -f "$VOUCHER_ROLL" ]; then
+		while IFS=',' read -r v_code v_drate v_urate v_dquota v_uquota v_sess v_used || [ -n "$v_code" ]; do
+			v_code_clean=$(printf '%s' "$v_code" | tr -d ' \t\r' | tr 'A-Z' 'a-z')
+			[ -z "$v_code_clean" ] && continue
+			if [ "$v_code_clean" != "$code_in" ]; then
 				v_used_clean=$(printf '%s' "$v_used" | tr -d '\r')
 				printf '%s,%s,%s,%s,%s,%s,%s\n' \
-					"$v_code" "$v_drate" "$v_urate" "$v_dquota" "$v_uquota" "$v_sess" "$v_used_clean" >> "$tmp_roll"
+					"$v_code" "$v_drate" "$v_urate" "$v_dquota" "$v_uquota" "$v_sess" "${v_used_clean:-0}" >> "$tmp_roll"
+				remaining=$((remaining + 1))
 			fi
-		fi
-	done < "$VOUCHER_ROLL"
+		done < "$VOUCHER_ROLL"
+	fi
 
 	mv "$tmp_roll" "$VOUCHER_ROLL"
+	lock_release
+
+	if [ -n "$BOT_TOKEN" ] && [ -n "$ADMIN_CHAT_ID" ]; then
+		notify_tg_used "$code_in" "$session_length" "$remaining" </dev/null >/dev/null 2>&1 &
+	fi
+}
+
+notify_tg_used() {
+	used_c="$1"
+	sess_m="${2:-0}"
+	rem_n="${3:-0}"
+
+	if [ "$sess_m" -gt 0 ] 2>/dev/null; then
+		t_txt="${sess_m} min"
+	else
+		t_txt="unlimited"
+	fi
+
+	msg="Code <code>${used_c}</code> activated and removed (${t_txt}).
+Remaining active codes: <b>${rem_n}</b>"
+
+	curl -sS --connect-timeout 5 --max-time 10 \
+		-X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+		--data-urlencode "chat_id=${ADMIN_CHAT_ID}" \
+		--data-urlencode "text=${msg}" \
+		-d "parse_mode=HTML" >/dev/null 2>&1
 }
 
 header() {
@@ -258,7 +305,7 @@ landing_page() {
 	auth_log
 
 	if [ "$ndsstatus" = "authenticated" ]; then
-		mark_voucher_used "$used_code"
+		remove_voucher "$used_code"
 
 		if [ "$session_length" -gt 0 ] 2>/dev/null; then
 			sess_msg="Access granted for $session_length min. You can close this window."
