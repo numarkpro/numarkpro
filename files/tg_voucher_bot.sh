@@ -1,6 +1,5 @@
-
 #!/bin/sh
-# Lightweight Telegram Bot for openNDS one-time vouchers (OpenWrt / BusyBox ash)
+# Lightweight Telegram Bot with Inline Buttons for openNDS vouchers (Pure ASCII / BusyBox ash)
 
 CONF_FILE="/etc/opennds/tg_bot.conf"
 [ -f "$CONF_FILE" ] && . "$CONF_FILE"
@@ -10,6 +9,8 @@ ADMIN_CHAT_ID="${ADMIN_CHAT_ID:-}"
 VOUCHER_ROLL="${VOUCHER_ROLL:-/tmp/ndslog/vouchers.txt}"
 LOCK_DIR="/tmp/ndslog/.vouchers.lock"
 OFFSET_FILE="/tmp/ndslog/.tg_offset"
+STATE_FILE="/tmp/ndslog/.tg_state"
+PAGE_SIZE=10
 
 if [ -z "$BOT_TOKEN" ] || [ -z "$ADMIN_CHAT_ID" ]; then
 	logger -t tg_voucher_bot "BOT_TOKEN or ADMIN_CHAT_ID not set in $CONF_FILE"
@@ -17,7 +18,7 @@ if [ -z "$BOT_TOKEN" ] || [ -z "$ADMIN_CHAT_ID" ]; then
 fi
 
 API_URL="https://api.telegram.org/bot${BOT_TOKEN}"
-KEYBOARD='{"keyboard":[[{"text":"/list"},{"text":"/gen 1 60"}],[{"text":"/gen 5 60"},{"text":"/help"}]],"resize_keyboard":true}'
+REPLY_KB='{"keyboard":[[{"text":"Codes"},{"text":"Generate"}],[{"text":"Add Code"},{"text":"Menu"}]],"resize_keyboard":true}'
 
 mkdir -p "$(dirname "$VOUCHER_ROLL")" "$(dirname "$LOCK_DIR")"
 [ -f "$VOUCHER_ROLL" ] || : > "$VOUCHER_ROLL"
@@ -36,6 +37,18 @@ lock_acquire() {
 
 lock_release() {
 	rmdir "$LOCK_DIR" 2>/dev/null || rm -rf "$LOCK_DIR"
+}
+
+state_set() {
+	printf '%s\n' "$1" > "$STATE_FILE"
+}
+
+state_get() {
+	[ -f "$STATE_FILE" ] && cat "$STATE_FILE" 2>/dev/null
+}
+
+state_clear() {
+	rm -f "$STATE_FILE"
 }
 
 is_uint() {
@@ -59,7 +72,7 @@ fmt_speed() {
 	if [ "$dr" = "0" ] && [ "$ur" = "0" ]; then
 		printf 'no limit'
 	else
-		printf '↓%s ↑%s kbps' "$dr" "$ur"
+		printf 'D:%s U:%s kbps' "$dr" "$ur"
 	fi
 }
 
@@ -67,30 +80,25 @@ fmt_time() {
 	m="${1:-0}"
 	if [ "$m" = "0" ]; then
 		printf 'unlimited'
+	elif [ "$m" -ge 60 ] && [ $((m % 60)) -eq 0 ]; then
+		printf '%sh' "$((m / 60))"
 	else
 		printf '%s min' "$m"
 	fi
 }
 
-send_msg() {
-	chat="$1"
-	msg="$2"
-	with_kb="${3:-0}"
-
-	if [ "$with_kb" = "1" ]; then
-		curl -sS --connect-timeout 10 --max-time 20 \
-			-X POST "${API_URL}/sendMessage" \
-			--data-urlencode "chat_id=${chat}" \
-			--data-urlencode "text=${msg}" \
-			-d "parse_mode=HTML" \
-			--data-urlencode "reply_markup=${KEYBOARD}" >/dev/null 2>&1
-	else
-		curl -sS --connect-timeout 10 --max-time 20 \
-			-X POST "${API_URL}/sendMessage" \
-			--data-urlencode "chat_id=${chat}" \
-			--data-urlencode "text=${msg}" \
-			-d "parse_mode=HTML" >/dev/null 2>&1
+count_active() {
+	cnt=0
+	if [ -f "$VOUCHER_ROLL" ]; then
+		while IFS=',' read -r v_code _dr _ur _dq _uq _sess v_used || [ -n "$v_code" ]; do
+			c=$(norm_code "$v_code")
+			case "$c" in ""|\#*) continue ;; esac
+			v_used_c=$(printf '%s' "$v_used" | tr -d ' \t\r')
+			[ -n "$v_used_c" ] && [ "$v_used_c" != "0" ] && continue
+			cnt=$((cnt + 1))
+		done < "$VOUCHER_ROLL"
 	fi
+	printf '%s' "$cnt"
 }
 
 code_exists() {
@@ -103,83 +111,340 @@ code_exists() {
 	return 1
 }
 
-cmd_help() {
-	chat="$1"
-	msg="<b>Wi-Fi Voucher Manager</b>
-
-<b>Commands:</b>
-/list — show all active codes as text
-/gen [count] [min] [down] [up] — generate random codes
-  <i>Example:</i> <code>/gen 5 60</code> or <code>/gen 3 120 10000 5000</code>
-/add &lt;code&gt; [min] [down] [up] — add a custom code
-  <i>Example:</i> <code>/add guest-2026 180</code>
-/edit &lt;code&gt; &lt;min&gt; [down] [up] — change time/speed of a code
-  <i>Example:</i> <code>/edit guest-2026 60 5000 2000</code>
-/rename &lt;old&gt; &lt;new&gt; — rename an existing code
-  <i>Example:</i> <code>/rename guest-2026 vip-2026</code>
-/del &lt;code&gt; — delete a code
-/clear — delete all codes
-
-<i>Tip:</i> Tap any code to copy it. <code>0</code> = unlimited."
-	send_msg "$chat" "$msg" 1
+get_code_info() {
+	target="$1"
+	G_DR="0"; G_UR="0"; G_DQ="0"; G_UQ="0"; G_SESS="0"; G_FOUND="0"
+	[ -f "$VOUCHER_ROLL" ] || return 1
+	while IFS=',' read -r v_code v_dr v_ur v_dq v_uq v_sess v_used || [ -n "$v_code" ]; do
+		c=$(norm_code "$v_code")
+		if [ "$c" = "$target" ]; then
+			v_used_c=$(printf '%s' "$v_used" | tr -d ' \t\r')
+			[ -n "$v_used_c" ] && [ "$v_used_c" != "0" ] && return 1
+			G_DR="${v_dr:-0}"
+			G_UR="${v_ur:-0}"
+			G_DQ="${v_dq:-0}"
+			G_UQ="${v_uq:-0}"
+			G_SESS="${v_sess:-0}"
+			G_FOUND="1"
+			return 0
+		fi
+	done < "$VOUCHER_ROLL"
+	return 1
 }
 
-cmd_list() {
+send_msg() {
 	chat="$1"
+	msg="$2"
+	markup="${3:-}"
+
+	if [ -n "$markup" ]; then
+		curl -sS --connect-timeout 10 --max-time 20 \
+			-X POST "${API_URL}/sendMessage" \
+			--data-urlencode "chat_id=${chat}" \
+			--data-urlencode "text=${msg}" \
+			-d "parse_mode=HTML" \
+			--data-urlencode "reply_markup=${markup}" >/dev/null 2>&1
+	else
+		curl -sS --connect-timeout 10 --max-time 20 \
+			-X POST "${API_URL}/sendMessage" \
+			--data-urlencode "chat_id=${chat}" \
+			--data-urlencode "text=${msg}" \
+			-d "parse_mode=HTML" >/dev/null 2>&1
+	fi
+}
+
+edit_msg() {
+	chat="$1"
+	mid="$2"
+	msg="$3"
+	markup="${4:-}"
+
+	if [ -z "$mid" ]; then
+		send_msg "$chat" "$msg" "$markup"
+		return
+	fi
+
+	if [ -n "$markup" ]; then
+		curl -sS --connect-timeout 10 --max-time 20 \
+			-X POST "${API_URL}/editMessageText" \
+			--data-urlencode "chat_id=${chat}" \
+			--data-urlencode "message_id=${mid}" \
+			--data-urlencode "text=${msg}" \
+			-d "parse_mode=HTML" \
+			--data-urlencode "reply_markup=${markup}" >/dev/null 2>&1
+	else
+		curl -sS --connect-timeout 10 --max-time 20 \
+			-X POST "${API_URL}/editMessageText" \
+			--data-urlencode "chat_id=${chat}" \
+			--data-urlencode "message_id=${mid}" \
+			--data-urlencode "text=${msg}" \
+			-d "parse_mode=HTML" >/dev/null 2>&1
+	fi
+}
+
+answer_cb() {
+	cbid="$1"
+	note="${2:-}"
+	[ -z "$cbid" ] && return
+	if [ -n "$note" ]; then
+		curl -sS --connect-timeout 5 --max-time 10 \
+			-X POST "${API_URL}/answerCallbackQuery" \
+			--data-urlencode "callback_query_id=${cbid}" \
+			--data-urlencode "text=${note}" >/dev/null 2>&1
+	else
+		curl -sS --connect-timeout 5 --max-time 10 \
+			-X POST "${API_URL}/answerCallbackQuery" \
+			--data-urlencode "callback_query_id=${cbid}" >/dev/null 2>&1
+	fi
+}
+
+# ===== UI VIEWS =====
+
+show_main_menu() {
+	chat="$1"
+	mid="${2:-}"
 	lock_acquire
-	total=0
-	chunk=""
-	chunk_n=0
+	cnt=$(count_active)
+	lock_release
 
-	if [ -f "$VOUCHER_ROLL" ]; then
-		while IFS=',' read -r v_code v_dr v_ur v_dq v_uq v_sess v_used || [ -n "$v_code" ]; do
-			c=$(norm_code "$v_code")
-			case "$c" in ""|\#*) continue ;; esac
-			v_used_c=$(printf '%s' "$v_used" | tr -d ' \t\r')
-			[ -n "$v_used_c" ] && [ "$v_used_c" != "0" ] && continue
+	msg="<b>Wi-Fi Voucher Manager</b>
+Active codes: <b>${cnt}</b>
 
-			total=$((total + 1))
-			chunk_n=$((chunk_n + 1))
+Choose an action:"
+	kb='{"inline_keyboard":[[{"text":"List Codes","callback_data":"list:0"},{"text":"Generate Codes","callback_data":"gen_menu"}],[{"text":"Add Custom Code","callback_data":"add_start"}],[{"text":"Delete All Codes","callback_data":"clear_ask"}]]}'
+	edit_msg "$chat" "$mid" "$msg" "$kb"
+}
+
+show_list() {
+	chat="$1"
+	page="${2:-0}"
+	mid="${3:-}"
+	is_uint "$page" || page=0
+
+	lock_acquire
+	total=$(count_active)
+
+	if [ "$total" -eq 0 ]; then
+		lock_release
+		msg="<b>No active codes</b>
+
+Generate random codes or add a custom code."
+		kb='{"inline_keyboard":[[{"text":"Generate Codes","callback_data":"gen_menu"},{"text":"Add Code","callback_data":"add_start"}],[{"text":"Menu","callback_data":"menu"}]]}'
+		edit_msg "$chat" "$mid" "$msg" "$kb"
+		return
+	fi
+
+	pages=$(( (total + PAGE_SIZE - 1) / PAGE_SIZE ))
+	[ "$page" -ge "$pages" ] && page=$((pages - 1))
+	start_idx=$((page * PAGE_SIZE))
+	end_idx=$((start_idx + PAGE_SIZE))
+
+	list_text=""
+	btn_rows=""
+	row_buf=""
+	row_cnt=0
+	idx=0
+
+	while IFS=',' read -r v_code v_dr v_ur v_dq v_uq v_sess v_used || [ -n "$v_code" ]; do
+		c=$(norm_code "$v_code")
+		case "$c" in ""|\#*) continue ;; esac
+		v_used_c=$(printf '%s' "$v_used" | tr -d ' \t\r')
+		[ -n "$v_used_c" ] && [ "$v_used_c" != "0" ] && continue
+
+		if [ "$idx" -ge "$start_idx" ] && [ "$idx" -lt "$end_idx" ]; then
 			t_str=$(fmt_time "${v_sess:-0}")
 			s_str=$(fmt_speed "${v_dr:-0}" "${v_ur:-0}")
-			line="• <code>${c}</code> — ${t_str} | ${s_str}"
-
-			if [ -z "$chunk" ]; then
-				chunk="$line"
+			line="- <code>${c}</code> | ${t_str} | ${s_str}"
+			if [ -z "$list_text" ]; then
+				list_text="$line"
 			else
-				chunk="${chunk}
+				list_text="${list_text}
 ${line}"
 			fi
 
-			if [ "$chunk_n" -ge 50 ]; then
-				send_msg "$chat" "<b>Active codes (part):</b>
-
-${chunk}"
-				chunk=""
-				chunk_n=0
+			btn="{\"text\":\"Edit ${c}\",\"callback_data\":\"code:${c}:${page}\"}"
+			if [ "$row_cnt" -eq 0 ]; then
+				row_buf="$btn"
+				row_cnt=1
+			else
+				row_buf="${row_buf},${btn}"
+				if [ -z "$btn_rows" ]; then
+					btn_rows="[${row_buf}]"
+				else
+					btn_rows="${btn_rows},[${row_buf}]"
+				fi
+				row_buf=""
+				row_cnt=0
 			fi
-		done < "$VOUCHER_ROLL"
+		fi
+		idx=$((idx + 1))
+	done < "$VOUCHER_ROLL"
+	lock_release
+
+	if [ "$row_cnt" -eq 1 ]; then
+		if [ -z "$btn_rows" ]; then
+			btn_rows="[${row_buf}]"
+		else
+			btn_rows="${btn_rows},[${row_buf}]"
+		fi
+	fi
+
+	nav_row=""
+	if [ "$pages" -gt 1 ]; then
+		nav_btns=""
+		if [ "$page" -gt 0 ]; then
+			prev_p=$((page - 1))
+			nav_btns="{\"text\":\"< Prev\",\"callback_data\":\"list:${prev_p}\"}"
+		fi
+		page_lbl="{\"text\":\"$((page + 1))/${pages}\",\"callback_data\":\"noop\"}"
+		if [ -n "$nav_btns" ]; then
+			nav_btns="${nav_btns},${page_lbl}"
+		else
+			nav_btns="$page_lbl"
+		fi
+		if [ "$((page + 1))" -lt "$pages" ]; then
+			next_p=$((page + 1))
+			nav_btns="${nav_btns},{\"text\":\"Next >\",\"callback_data\":\"list:${next_p}\"}"
+		fi
+		nav_row=",[${nav_btns}]"
+	fi
+
+	ctrl_row=", [{\"text\":\"Refresh\",\"callback_data\":\"list:${page}\"},{\"text\":\"Generate\",\"callback_data\":\"gen_menu\"},{\"text\":\"Menu\",\"callback_data\":\"menu\"}]"
+	kb="{\"inline_keyboard\":[${btn_rows}${nav_row}${ctrl_row}]}"
+
+	if [ "$pages" -gt 1 ]; then
+		header_txt="<b>Active codes (${total})</b> - page $((page + 1))/${pages}"
+	else
+		header_txt="<b>Active codes (${total})</b>"
+	fi
+
+	msg="${header_txt}
+
+${list_text}
+
+<i>Tap a code to copy it, or select a button below to edit:</i>"
+	edit_msg "$chat" "$mid" "$msg" "$kb"
+}
+
+show_code_card() {
+	chat="$1"
+	code="$2"
+	page="${3:-0}"
+	mid="${4:-}"
+	is_uint "$page" || page=0
+
+	lock_acquire
+	if ! get_code_info "$code"; then
+		lock_release
+		show_list "$chat" "$page" "$mid"
+		return
 	fi
 	lock_release
 
-	if [ "$total" -eq 0 ]; then
-		send_msg "$chat" "No active codes. Use <code>/gen 5 60</code> or <code>/add my-code 60</code>."
-	elif [ -n "$chunk" ]; then
-		send_msg "$chat" "<b>Active codes (${total}):</b>
+	t_str=$(fmt_time "$G_SESS")
+	s_str=$(fmt_speed "$G_DR" "$G_UR")
 
-${chunk}"
-	fi
+	msg="<b>Code:</b> <code>${code}</code>
+<b>Duration:</b> ${t_str}
+<b>Speed limit:</b> ${s_str}
+
+<i>Tap the code above to copy it.</i>"
+	kb="{\"inline_keyboard\":[[{\"text\":\"Time\",\"callback_data\":\"tmenu:${code}:${page}\"},{\"text\":\"Speed\",\"callback_data\":\"smenu:${code}:${page}\"}],[{\"text\":\"Rename\",\"callback_data\":\"ren:${code}:${page}\"},{\"text\":\"Delete\",\"callback_data\":\"del:${code}:${page}\"}],[{\"text\":\"Back to List\",\"callback_data\":\"list:${page}\"}]]}"
+	edit_msg "$chat" "$mid" "$msg" "$kb"
 }
 
-cmd_gen() {
+show_time_menu() {
+	chat="$1"
+	code="$2"
+	page="${3:-0}"
+	mid="${4:-}"
+
+	msg="<b>Session duration for</b> <code>${code}</code>
+
+Select time limit:"
+	kb="{\"inline_keyboard\":[[{\"text\":\"30 min\",\"callback_data\":\"settime:${code}:30:${page}\"},{\"text\":\"1 hour\",\"callback_data\":\"settime:${code}:60:${page}\"},{\"text\":\"3 hours\",\"callback_data\":\"settime:${code}:180:${page}\"}],[{\"text\":\"12 hours\",\"callback_data\":\"settime:${code}:720:${page}\"},{\"text\":\"24 hours\",\"callback_data\":\"settime:${code}:1440:${page}\"},{\"text\":\"Unlimited\",\"callback_data\":\"settime:${code}:0:${page}\"}],[{\"text\":\"Custom (min)\",\"callback_data\":\"ctim:${code}:${page}\"}],[{\"text\":\"Back\",\"callback_data\":\"code:${code}:${page}\"}]]}"
+	edit_msg "$chat" "$mid" "$msg" "$kb"
+}
+
+show_speed_menu() {
+	chat="$1"
+	code="$2"
+	page="${3:-0}"
+	mid="${4:-}"
+
+	msg="<b>Speed limit for</b> <code>${code}</code>
+
+Select speed (Download / Upload):"
+	kb="{\"inline_keyboard\":[[{\"text\":\"No limit\",\"callback_data\":\"setspeed:${code}:0:0:${page}\"}],[{\"text\":\"5 / 2 Mbps\",\"callback_data\":\"setspeed:${code}:5000:2000:${page}\"},{\"text\":\"10 / 5 Mbps\",\"callback_data\":\"setspeed:${code}:10000:5000:${page}\"}],[{\"text\":\"25 / 10 Mbps\",\"callback_data\":\"setspeed:${code}:25000:10000:${page}\"},{\"text\":\"50 / 20 Mbps\",\"callback_data\":\"setspeed:${code}:50000:20000:${page}\"}],[{\"text\":\"Custom (kbps)\",\"callback_data\":\"cspd:${code}:${page}\"}],[{\"text\":\"Back\",\"callback_data\":\"code:${code}:${page}\"}]]}"
+	edit_msg "$chat" "$mid" "$msg" "$kb"
+}
+
+show_gen_menu() {
+	chat="$1"
+	mid="${2:-}"
+
+	msg="<b>Generate Random Codes</b>
+
+How many one-time codes do you want to create?"
+	kb='{"inline_keyboard":[[{"text":"1 code","callback_data":"gencnt:1"},{"text":"3 codes","callback_data":"gencnt:3"}],[{"text":"5 codes","callback_data":"gencnt:5"},{"text":"10 codes","callback_data":"gencnt:10"}],[{"text":"Menu","callback_data":"menu"}]]}'
+	edit_msg "$chat" "$mid" "$msg" "$kb"
+}
+
+show_gen_duration() {
+	chat="$1"
+	cnt="$2"
+	mid="${3:-}"
+
+	msg="<b>Generate ${cnt} code(s)</b>
+
+Select session duration:"
+	kb="{\"inline_keyboard\":[[{\"text\":\"30 min\",\"callback_data\":\"genrun:${cnt}:30\"},{\"text\":\"1 hour\",\"callback_data\":\"genrun:${cnt}:60\"},{\"text\":\"3 hours\",\"callback_data\":\"genrun:${cnt}:180\"}],[{\"text\":\"12 hours\",\"callback_data\":\"genrun:${cnt}:720\"},{\"text\":\"24 hours\",\"callback_data\":\"genrun:${cnt}:1440\"},{\"text\":\"Unlimited\",\"callback_data\":\"genrun:${cnt}:0\"}],[{\"text\":\"Back\",\"callback_data\":\"gen_menu\"}]]}"
+	edit_msg "$chat" "$mid" "$msg" "$kb"
+}
+
+show_add_duration() {
+	chat="$1"
+	code="$2"
+	mid="${3:-}"
+
+	msg="<b>New code:</b> <code>${code}</code>
+
+Select session duration:"
+	kb="{\"inline_keyboard\":[[{\"text\":\"30 min\",\"callback_data\":\"addrun:${code}:30\"},{\"text\":\"1 hour\",\"callback_data\":\"addrun:${code}:60\"},{\"text\":\"3 hours\",\"callback_data\":\"addrun:${code}:180\"}],[{\"text\":\"12 hours\",\"callback_data\":\"addrun:${code}:720\"},{\"text\":\"24 hours\",\"callback_data\":\"addrun:${code}:1440\"},{\"text\":\"Unlimited\",\"callback_data\":\"addrun:${code}:0\"}],[{\"text\":\"Cancel\",\"callback_data\":\"cancel\"}]]}"
+	edit_msg "$chat" "$mid" "$msg" "$kb"
+}
+
+show_clear_confirm() {
+	chat="$1"
+	mid="${2:-}"
+	lock_acquire
+	cnt=$(count_active)
+	lock_release
+
+	if [ "$cnt" -eq 0 ]; then
+		show_list "$chat" 0 "$mid"
+		return
+	fi
+
+	msg="<b>Delete all active codes (${cnt})?</b>
+
+This action cannot be undone."
+	kb='{"inline_keyboard":[[{"text":"Yes, Delete All","callback_data":"clear_yes"},{"text":"Cancel","callback_data":"menu"}]]}'
+	edit_msg "$chat" "$mid" "$msg" "$kb"
+}
+
+# ===== DATA OPERATIONS =====
+
+do_gen() {
 	chat="$1"
 	count="${2:-5}"
 	mins="${3:-60}"
 	dr="${4:-0}"
 	ur="${5:-0}"
+	mid="${6:-}"
 
 	if ! is_uint "$count" || ! is_uint "$mins" || ! is_uint "$dr" || ! is_uint "$ur"; then
-		send_msg "$chat" "Invalid numbers. Example: <code>/gen 5 60</code> or <code>/gen 3 120 10000 5000</code>"
+		send_msg "$chat" "Invalid numbers. Example: <code>/gen 5 60</code>"
 		return
 	fi
 	if [ "$count" -lt 1 ] || [ "$count" -gt 50 ]; then
@@ -191,24 +456,21 @@ cmd_gen() {
 	gen_list=""
 	i=0
 	attempts=0
-	while [ "$i" -lt "$count" ] && [ "$attempts" -lt 200 ]; do
+	while [ "$i" -lt "$count" ] && [ "$attempts" -lt 250 ]; do
 		attempts=$((attempts + 1))
 		raw=$(dd if=/dev/urandom bs=256 count=1 2>/dev/null | tr -dc '23456789abcdefghjkmnpqrstuvwxyz')
 		[ "${#raw}" -lt 8 ] && continue
 		p1=$(printf '%s' "$raw" | cut -c1-4)
 		p2=$(printf '%s' "$raw" | cut -c5-8)
 		code="${p1}-${p2}"
-
-		if code_exists "$code"; then
-			continue
-		fi
+		code_exists "$code" && continue
 
 		printf '%s,%s,%s,0,0,%s,0\n' "$code" "$dr" "$ur" "$mins" >> "$VOUCHER_ROLL"
 		if [ -z "$gen_list" ]; then
-			gen_list="• <code>${code}</code>"
+			gen_list="- <code>${code}</code>"
 		else
 			gen_list="${gen_list}
-• <code>${code}</code>"
+- <code>${code}</code>"
 		fi
 		i=$((i + 1))
 	done
@@ -216,71 +478,39 @@ cmd_gen() {
 
 	t_str=$(fmt_time "$mins")
 	s_str=$(fmt_speed "$dr" "$ur")
-	send_msg "$chat" "<b>Generated ${i} codes</b> (${t_str} | ${s_str}):
+	msg="<b>Generated ${i} code(s)</b> (${t_str} | ${s_str})
 
-${gen_list}"
+${gen_list}
+
+<i>Tap any code to copy it.</i>"
+	kb='{"inline_keyboard":[[{"text":"All Codes","callback_data":"list:0"},{"text":"Generate More","callback_data":"gen_menu"}],[{"text":"Menu","callback_data":"menu"}]]}'
+	edit_msg "$chat" "$mid" "$msg" "$kb"
 }
 
-cmd_add() {
-	chat="$1"
-	code=$(norm_code "$2")
-	mins="${3:-60}"
-	dr="${4:-0}"
-	ur="${5:-0}"
-
-	if [ -z "$code" ] || ! is_valid_code "$code"; then
-		send_msg "$chat" "Invalid code. Use 4-24 chars: letters, digits, hyphen.
-Example: <code>/add guest-2026 120</code>"
-		return
-	fi
-	if ! is_uint "$mins" || ! is_uint "$dr" || ! is_uint "$ur"; then
-		send_msg "$chat" "Minutes and speeds must be numbers (0 = unlimited)."
-		return
-	fi
+do_add() {
+	code="$1"
+	mins="${2:-60}"
+	dr="${3:-0}"
+	ur="${4:-0}"
 
 	lock_acquire
 	if code_exists "$code"; then
 		lock_release
-		send_msg "$chat" "Code <code>${code}</code> already exists. Use <code>/edit ${code} ${mins}</code> to update it."
-		return
+		return 1
 	fi
 	printf '%s,%s,%s,0,0,%s,0\n' "$code" "$dr" "$ur" "$mins" >> "$VOUCHER_ROLL"
 	lock_release
-
-	t_str=$(fmt_time "$mins")
-	s_str=$(fmt_speed "$dr" "$ur")
-	send_msg "$chat" "Added <code>${code}</code> — ${t_str} | ${s_str}"
+	return 0
 }
 
-cmd_edit() {
-	chat="$1"
-	code=$(norm_code "$2")
-	new_mins="$3"
-	new_dr="$4"
-	new_ur="$5"
-
-	if [ -z "$code" ] || [ -z "$new_mins" ]; then
-		send_msg "$chat" "Usage: <code>/edit &lt;code&gt; &lt;min&gt; [down_kbps] [up_kbps]</code>
-Example: <code>/edit 1234-abcd 180</code>"
-		return
-	fi
-	if ! is_uint "$new_mins"; then
-		send_msg "$chat" "Minutes must be a number (0 = unlimited). To rename a code, use <code>/rename &lt;old&gt; &lt;new&gt;</code>."
-		return
-	fi
-	if [ -n "$new_dr" ] && ! is_uint "$new_dr"; then
-		send_msg "$chat" "Download speed must be a number in kbps (0 = no limit)."
-		return
-	fi
-	if [ -n "$new_ur" ] && ! is_uint "$new_ur"; then
-		send_msg "$chat" "Upload speed must be a number in kbps (0 = no limit)."
-		return
-	fi
+do_edit() {
+	code="$1"
+	new_mins="$2"
+	new_dr="$3"
+	new_ur="$4"
 
 	lock_acquire
 	found=0
-	final_dr="0"
-	final_ur="0"
 	tmp_roll="${VOUCHER_ROLL}.tmp.$$"
 	: > "$tmp_roll"
 
@@ -290,10 +520,11 @@ Example: <code>/edit 1234-abcd 180</code>"
 			[ -z "$c" ] && continue
 			if [ "$c" = "$code" ]; then
 				found=1
-				final_dr="${new_dr:-${v_dr:-0}}"
-				final_ur="${new_ur:-${v_ur:-0}}"
+				f_sess="${new_mins:-${v_sess:-0}}"
+				f_dr="${new_dr:-${v_dr:-0}}"
+				f_ur="${new_ur:-${v_ur:-0}}"
 				printf '%s,%s,%s,%s,%s,%s,0\n' \
-					"$c" "$final_dr" "$final_ur" "${v_dq:-0}" "${v_uq:-0}" "$new_mins" >> "$tmp_roll"
+					"$c" "$f_dr" "$f_ur" "${v_dq:-0}" "${v_uq:-0}" "$f_sess" >> "$tmp_roll"
 			else
 				v_used_c=$(printf '%s' "$v_used" | tr -d '\r')
 				printf '%s,%s,%s,%s,%s,%s,%s\n' \
@@ -305,35 +536,22 @@ Example: <code>/edit 1234-abcd 180</code>"
 	if [ "$found" -eq 1 ]; then
 		mv "$tmp_roll" "$VOUCHER_ROLL"
 		lock_release
-		t_str=$(fmt_time "$new_mins")
-		s_str=$(fmt_speed "$final_dr" "$final_ur")
-		send_msg "$chat" "Updated <code>${code}</code> — ${t_str} | ${s_str}"
+		return 0
 	else
 		rm -f "$tmp_roll"
 		lock_release
-		send_msg "$chat" "Code <code>${code}</code> not found."
+		return 1
 	fi
 }
 
-cmd_rename() {
-	chat="$1"
-	old_code=$(norm_code "$2")
-	new_code=$(norm_code "$3")
-
-	if [ -z "$old_code" ] || [ -z "$new_code" ]; then
-		send_msg "$chat" "Usage: <code>/rename &lt;old_code&gt; &lt;new_code&gt;</code>"
-		return
-	fi
-	if ! is_valid_code "$new_code"; then
-		send_msg "$chat" "Invalid new code. Use 4-24 chars: letters, digits, hyphen."
-		return
-	fi
+do_rename() {
+	old_code="$1"
+	new_code="$2"
 
 	lock_acquire
 	if [ "$old_code" != "$new_code" ] && code_exists "$new_code"; then
 		lock_release
-		send_msg "$chat" "Code <code>${new_code}</code> already exists."
-		return
+		return 2
 	fi
 
 	found=0
@@ -359,23 +577,16 @@ cmd_rename() {
 	if [ "$found" -eq 1 ]; then
 		mv "$tmp_roll" "$VOUCHER_ROLL"
 		lock_release
-		send_msg "$chat" "Renamed <code>${old_code}</code> → <code>${new_code}</code>"
+		return 0
 	else
 		rm -f "$tmp_roll"
 		lock_release
-		send_msg "$chat" "Code <code>${old_code}</code> not found."
+		return 1
 	fi
 }
 
-cmd_del() {
-	chat="$1"
-	code=$(norm_code "$2")
-
-	if [ -z "$code" ]; then
-		send_msg "$chat" "Usage: <code>/del &lt;code&gt;</code>"
-		return
-	fi
-
+do_del() {
+	code="$1"
 	lock_acquire
 	found=0
 	tmp_roll="${VOUCHER_ROLL}.tmp.$$"
@@ -398,27 +609,249 @@ cmd_del() {
 	if [ "$found" -eq 1 ]; then
 		mv "$tmp_roll" "$VOUCHER_ROLL"
 		lock_release
-		send_msg "$chat" "Deleted <code>${code}</code>"
+		return 0
 	else
 		rm -f "$tmp_roll"
 		lock_release
-		send_msg "$chat" "Code <code>${code}</code> not found."
+		return 1
 	fi
 }
 
-cmd_clear() {
+# ===== HANDLERS =====
+
+handle_callback() {
+	cbid="$1"
+	chat="$2"
+	mid="$3"
+	data="$4"
+
+	[ "$chat" != "$ADMIN_CHAT_ID" ] && { answer_cb "$cbid"; return; }
+	state_clear
+
+	old_ifs="$IFS"
+	IFS=':'
+	set -f
+	# shellcheck disable=SC2086
+	set -- $data
+	set +f
+	IFS="$old_ifs"
+
+	action="$1"
+	a2="$2"
+	a3="$3"
+	a4="$4"
+	a5="$5"
+
+	case "$action" in
+		noop)
+			answer_cb "$cbid"
+			;;
+		menu)
+			answer_cb "$cbid"
+			show_main_menu "$chat" "$mid"
+			;;
+		cancel)
+			answer_cb "$cbid" "Canceled"
+			show_main_menu "$chat" "$mid"
+			;;
+		list)
+			answer_cb "$cbid"
+			show_list "$chat" "$a2" "$mid"
+			;;
+		gen_menu)
+			answer_cb "$cbid"
+			show_gen_menu "$chat" "$mid"
+			;;
+		gencnt)
+			answer_cb "$cbid"
+			show_gen_duration "$chat" "$a2" "$mid"
+			;;
+		genrun)
+			answer_cb "$cbid" "Codes generated"
+			do_gen "$chat" "$a2" "$a3" 0 0 "$mid"
+			;;
+		add_start)
+			answer_cb "$cbid"
+			state_set "add_code"
+			kb='{"inline_keyboard":[[{"text":"Cancel","callback_data":"cancel"}]]}'
+			edit_msg "$chat" "$mid" "<b>Add Custom Code</b>
+
+Send your desired code (4-24 chars: letters, digits, hyphen).
+<i>Example:</i> <code>guest-2026</code>" "$kb"
+			;;
+		addrun)
+			if do_add "$a2" "$a3" 0 0; then
+				answer_cb "$cbid" "Code added"
+				show_code_card "$chat" "$a2" 0 "$mid"
+			else
+				answer_cb "$cbid" "Code already exists"
+				show_list "$chat" 0 "$mid"
+			fi
+			;;
+		code)
+			answer_cb "$cbid"
+			show_code_card "$chat" "$a2" "$a3" "$mid"
+			;;
+		tmenu)
+			answer_cb "$cbid"
+			show_time_menu "$chat" "$a2" "$a3" "$mid"
+			;;
+		smenu)
+			answer_cb "$cbid"
+			show_speed_menu "$chat" "$a2" "$a3" "$mid"
+			;;
+		settime)
+			if do_edit "$a2" "$a3" "" ""; then
+				answer_cb "$cbid" "Duration updated"
+			else
+				answer_cb "$cbid" "Code not found"
+			fi
+			show_code_card "$chat" "$a2" "$a4" "$mid"
+			;;
+		setspeed)
+			if do_edit "$a2" "" "$a3" "$a4"; then
+				answer_cb "$cbid" "Speed updated"
+			else
+				answer_cb "$cbid" "Code not found"
+			fi
+			show_code_card "$chat" "$a2" "$a5" "$mid"
+			;;
+		ctim)
+			answer_cb "$cbid"
+			state_set "custom_time:${a2}:${a3}"
+			kb="{\"inline_keyboard\":[[{\"text\":\"Cancel\",\"callback_data\":\"code:${a2}:${a3}\"}]]}"
+			edit_msg "$chat" "$mid" "<b>Duration for</b> <code>${a2}</code>
+
+Send duration in minutes (<code>0</code> = unlimited).
+<i>Example:</i> <code>90</code>" "$kb"
+			;;
+		cspd)
+			answer_cb "$cbid"
+			state_set "custom_speed:${a2}:${a3}"
+			kb="{\"inline_keyboard\":[[{\"text\":\"Cancel\",\"callback_data\":\"code:${a2}:${a3}\"}]]}"
+			edit_msg "$chat" "$mid" "<b>Speed limit for</b> <code>${a2}</code>
+
+Send two numbers in kbps: <b>download upload</b> (<code>0 0</code> = no limit).
+<i>Example (15/5 Mbps):</i> <code>15000 5000</code>" "$kb"
+			;;
+		ren)
+			answer_cb "$cbid"
+			state_set "rename:${a2}:${a3}"
+			kb="{\"inline_keyboard\":[[{\"text\":\"Cancel\",\"callback_data\":\"code:${a2}:${a3}\"}]]}"
+			edit_msg "$chat" "$mid" "<b>Rename code</b> <code>${a2}</code>
+
+Send the new code name (4-24 chars: letters, digits, hyphen):" "$kb"
+			;;
+		del)
+			if do_del "$a2"; then
+				answer_cb "$cbid" "Deleted ${a2}"
+			else
+				answer_cb "$cbid" "Code not found"
+			fi
+			show_list "$chat" "$a3" "$mid"
+			;;
+		clear_ask)
+			answer_cb "$cbid"
+			show_clear_confirm "$chat" "$mid"
+			;;
+		clear_yes)
+			lock_acquire
+			: > "$VOUCHER_ROLL"
+			lock_release
+			answer_cb "$cbid" "All codes deleted"
+			show_main_menu "$chat" "$mid"
+			;;
+		*)
+			answer_cb "$cbid"
+			;;
+	esac
+}
+
+handle_state_input() {
 	chat="$1"
-	confirm="$2"
+	text="$2"
+	st="$3"
 
-	if [ "$confirm" != "yes" ]; then
-		send_msg "$chat" "To delete ALL codes, send: <code>/clear yes</code>"
-		return
-	fi
+	old_ifs="$IFS"
+	IFS=':'
+	set -f
+	# shellcheck disable=SC2086
+	set -- $st
+	set +f
+	IFS="$old_ifs"
 
-	lock_acquire
-	: > "$VOUCHER_ROLL"
-	lock_release
-	send_msg "$chat" "All codes have been deleted."
+	s_act="$1"
+	s_code="$2"
+	s_page="${3:-0}"
+
+	case "$s_act" in
+		add_code)
+			new_c=$(norm_code "$text")
+			if ! is_valid_code "$new_c"; then
+				kb='{"inline_keyboard":[[{"text":"Cancel","callback_data":"cancel"}]]}'
+				send_msg "$chat" "Invalid format. Use 4-24 chars (letters, digits, hyphen). Try again:" "$kb"
+				return
+			fi
+			lock_acquire
+			if code_exists "$new_c"; then
+				lock_release
+				kb='{"inline_keyboard":[[{"text":"Cancel","callback_data":"cancel"}]]}'
+				send_msg "$chat" "Code <code>${new_c}</code> already exists. Enter another:" "$kb"
+				return
+			fi
+			lock_release
+			state_clear
+			show_add_duration "$chat" "$new_c"
+			;;
+		rename)
+			new_c=$(norm_code "$text")
+			if ! is_valid_code "$new_c"; then
+				kb="{\"inline_keyboard\":[[{\"text\":\"Cancel\",\"callback_data\":\"code:${s_code}:${s_page}\"}]]}"
+				send_msg "$chat" "Invalid format. Use 4-24 chars (letters, digits, hyphen). Try again:" "$kb"
+				return
+			fi
+			do_rename "$s_code" "$new_c"
+			rc=$?
+			if [ "$rc" -eq 0 ]; then
+				state_clear
+				show_code_card "$chat" "$new_c" "$s_page"
+			elif [ "$rc" -eq 2 ]; then
+				kb="{\"inline_keyboard\":[[{\"text\":\"Cancel\",\"callback_data\":\"code:${s_code}:${s_page}\"}]]}"
+				send_msg "$chat" "Code <code>${new_c}</code> already exists. Enter another name:" "$kb"
+			else
+				state_clear
+				send_msg "$chat" "Code <code>${s_code}</code> not found."
+				show_list "$chat" "$s_page"
+			fi
+			;;
+		custom_time)
+			mins=$(printf '%s' "$text" | tr -d ' \t\r\n')
+			if ! is_uint "$mins"; then
+				kb="{\"inline_keyboard\":[[{\"text\":\"Cancel\",\"callback_data\":\"code:${s_code}:${s_page}\"}]]}"
+				send_msg "$chat" "Enter duration in minutes as a number (<code>0</code> = unlimited):" "$kb"
+				return
+			fi
+			state_clear
+			do_edit "$s_code" "$mins" "" ""
+			show_code_card "$chat" "$s_code" "$s_page"
+			;;
+		custom_speed)
+			set -f
+			# shellcheck disable=SC2086
+			set -- $text
+			set +f
+			dr="$1"
+			ur="${2:-$1}"
+			if ! is_uint "$dr" || ! is_uint "$ur"; then
+				kb="{\"inline_keyboard\":[[{\"text\":\"Cancel\",\"callback_data\":\"code:${s_code}:${s_page}\"}]]}"
+				send_msg "$chat" "Enter two numbers in kbps separated by a space (e.g. <code>10000 5000</code> or <code>0 0</code>):" "$kb"
+				return
+			fi
+			state_clear
+			do_edit "$s_code" "" "$dr" "$ur"
+			show_code_card "$chat" "$s_code" "$s_page"
+			;;
+	esac
 }
 
 handle_message() {
@@ -427,6 +860,49 @@ handle_message() {
 
 	[ "$chat" != "$ADMIN_CHAT_ID" ] && return
 
+	# Bottom reply keyboard buttons
+	case "$text" in
+		"Codes")
+			state_clear
+			show_list "$chat" 0
+			return
+			;;
+		"Generate")
+			state_clear
+			show_gen_menu "$chat"
+			return
+			;;
+		"Add Code")
+			state_clear
+			state_set "add_code"
+			kb='{"inline_keyboard":[[{"text":"Cancel","callback_data":"cancel"}]]}'
+			send_msg "$chat" "<b>Add Custom Code</b>
+
+Send your desired code (4-24 chars: letters, digits, hyphen).
+<i>Example:</i> <code>guest-2026</code>" "$kb"
+			return
+			;;
+		"Menu")
+			state_clear
+			show_main_menu "$chat"
+			return
+			;;
+	esac
+
+	# Check if waiting for interactive input (unless user sent a slash command)
+	case "$text" in
+		/*)
+			state_clear
+			;;
+		*)
+			cur_state=$(state_get)
+			if [ -n "$cur_state" ]; then
+				handle_state_input "$chat" "$text" "$cur_state"
+				return
+			fi
+			;;
+	esac
+
 	set -f
 	# shellcheck disable=SC2086
 	set -- $text
@@ -434,15 +910,89 @@ handle_message() {
 
 	cmd="${1%%@*}"
 	case "$cmd" in
-		/start|/help) cmd_help "$chat" ;;
-		/list)        cmd_list "$chat" ;;
-		/gen)         cmd_gen "$chat" "$2" "$3" "$4" "$5" ;;
-		/add)         cmd_add "$chat" "$2" "$3" "$4" "$5" ;;
-		/edit)        cmd_edit "$chat" "$2" "$3" "$4" "$5" ;;
-		/rename)      cmd_rename "$chat" "$2" "$3" ;;
-		/del)         cmd_del "$chat" "$2" ;;
-		/clear)       cmd_clear "$chat" "$2" ;;
-		*)            send_msg "$chat" "Unknown command. Send /help to see all commands." ;;
+		/start|/menu)
+			send_msg "$chat" "Wi-Fi Voucher panel ready." "$REPLY_KB"
+			show_main_menu "$chat"
+			;;
+		/help)
+			send_msg "$chat" "<b>Quick commands (in addition to buttons):</b>
+/menu - main menu
+/list - list active codes
+/gen [count] [min] [down] [up]
+/add &lt;code&gt; [min] [down] [up]
+/edit &lt;code&gt; &lt;min&gt; [down] [up]
+/rename &lt;old&gt; &lt;new&gt;
+/del &lt;code&gt;
+/clear yes - delete all" "$REPLY_KB"
+			;;
+		/list)
+			show_list "$chat" 0
+			;;
+		/gen)
+			do_gen "$chat" "$2" "$3" "$4" "$5"
+			;;
+		/add)
+			c=$(norm_code "$2")
+			if [ -z "$c" ] || ! is_valid_code "$c"; then
+				send_msg "$chat" "Example: <code>/add guest-2026 120</code>"
+			elif ! is_uint "${3:-60}" || ! is_uint "${4:-0}" || ! is_uint "${5:-0}"; then
+				send_msg "$chat" "Minutes and speed limits must be numbers."
+			elif do_add "$c" "${3:-60}" "${4:-0}" "${5:-0}"; then
+				show_code_card "$chat" "$c" 0
+			else
+				send_msg "$chat" "Code <code>${c}</code> already exists."
+			fi
+			;;
+		/edit)
+			c=$(norm_code "$2")
+			if [ -z "$c" ] || ! is_uint "$3"; then
+				send_msg "$chat" "Example: <code>/edit guest-2026 60 10000 5000</code>"
+			elif do_edit "$c" "$3" "$4" "$5"; then
+				show_code_card "$chat" "$c" 0
+			else
+				send_msg "$chat" "Code <code>${c}</code> not found."
+			fi
+			;;
+		/rename)
+			old_c=$(norm_code "$2")
+			new_c=$(norm_code "$3")
+			if [ -z "$old_c" ] || ! is_valid_code "$new_c"; then
+				send_msg "$chat" "Example: <code>/rename old-code new-code</code>"
+			else
+				do_rename "$old_c" "$new_c"
+				rc=$?
+				if [ "$rc" -eq 0 ]; then
+					show_code_card "$chat" "$new_c" 0
+				elif [ "$rc" -eq 2 ]; then
+					send_msg "$chat" "Code <code>${new_c}</code> already exists."
+				else
+					send_msg "$chat" "Code <code>${old_c}</code> not found."
+				fi
+			fi
+			;;
+		/del)
+			c=$(norm_code "$2")
+			if [ -z "$c" ]; then
+				send_msg "$chat" "Example: <code>/del guest-2026</code>"
+			elif do_del "$c"; then
+				send_msg "$chat" "Code <code>${c}</code> deleted."
+			else
+				send_msg "$chat" "Code <code>${c}</code> not found."
+			fi
+			;;
+		/clear)
+			if [ "$2" = "yes" ]; then
+				lock_acquire
+				: > "$VOUCHER_ROLL"
+				lock_release
+				send_msg "$chat" "All codes deleted."
+			else
+				show_clear_confirm "$chat"
+			fi
+			;;
+		*)
+			show_main_menu "$chat"
+			;;
 	esac
 }
 
@@ -472,11 +1022,18 @@ if [ "${TG_BOT_TEST_MODE:-0}" = "0" ]; then
 			offset=$((uid + 1))
 			printf '%s\n' "$offset" > "$OFFSET_FILE"
 
-			chat_id=$(printf '%s' "$resp" | jsonfilter -e '@.result[0].message.chat.id' 2>/dev/null)
-			msg_text=$(printf '%s' "$resp" | jsonfilter -e '@.result[0].message.text' 2>/dev/null)
-
-			if [ -n "$chat_id" ] && [ -n "$msg_text" ]; then
-				handle_message "$chat_id" "$msg_text"
+			cb_id=$(printf '%s' "$resp" | jsonfilter -e '@.result[0].callback_query.id' 2>/dev/null)
+			if [ -n "$cb_id" ]; then
+				cb_chat=$(printf '%s' "$resp" | jsonfilter -e '@.result[0].callback_query.message.chat.id' 2>/dev/null)
+				cb_mid=$(printf '%s' "$resp" | jsonfilter -e '@.result[0].callback_query.message.message_id' 2>/dev/null)
+				cb_data=$(printf '%s' "$resp" | jsonfilter -e '@.result[0].callback_query.data' 2>/dev/null)
+				handle_callback "$cb_id" "$cb_chat" "$cb_mid" "$cb_data"
+			else
+				chat_id=$(printf '%s' "$resp" | jsonfilter -e '@.result[0].message.chat.id' 2>/dev/null)
+				msg_text=$(printf '%s' "$resp" | jsonfilter -e '@.result[0].message.text' 2>/dev/null)
+				if [ -n "$chat_id" ] && [ -n "$msg_text" ]; then
+					handle_message "$chat_id" "$msg_text"
+				fi
 			fi
 		fi
 	done
